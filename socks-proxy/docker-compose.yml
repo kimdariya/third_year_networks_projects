@@ -1,0 +1,29 @@
+services:
+  proxy:
+    build: .
+    ports:
+      - "1080:1080"
+    restart: unless-stopped
+
+  test:
+    image: curlimages/curl:8.5.0
+    depends_on:
+      - proxy
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        echo "== wait for proxy =="
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+          if curl -s -o /dev/null --max-time 2 --socks5-hostname proxy:1080 http://example.com/; then
+            break
+          fi
+          sleep 0.5
+        done
+        echo "== GET http://example.com/ via SOCKS5 =="
+        code=$$(curl -s -o /tmp/body -w "%{http_code}" --max-time 15 --socks5-hostname proxy:1080 http://example.com/)
+        echo "HTTP $$code"
+        head -c 200 /tmp/body; echo
+        test "$$code" = "200"
+        echo "OK"
+    restart: "no"
