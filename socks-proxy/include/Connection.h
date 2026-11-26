@@ -52,7 +52,6 @@ private:
     void terminate();
 
     void arm(std::chrono::milliseconds after) { deadline_ = Clock::now() + after; }
-    void touch();
 
     UniqueFd client_;
     UniqueFd remote_;

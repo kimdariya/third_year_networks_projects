@@ -38,8 +38,9 @@ constexpr size_t kReplyPortOffset = kReplyAddrOffset + kIPv4Size;
 constexpr size_t kReplySize = kReplyPortOffset + kPortSize;
 
 constexpr std::chrono::milliseconds kHandshakeTimeout{10000};
+constexpr std::chrono::milliseconds kResolveTimeout{7000};
 constexpr std::chrono::milliseconds kConnectTimeout{10000};
-constexpr std::chrono::milliseconds kIdleTimeout{600000};
+constexpr std::chrono::milliseconds kReplyTimeout{2000};
 
 bool retry(int e) { return e == EAGAIN || e == EWOULDBLOCK || e == EINTR; }
 
@@ -66,7 +67,7 @@ bool failed(int fd) {
     return err != 0;
 }
 
-}
+} 
 
 Connection::Connection(UniqueFd client, DnsResolver& dns)
     : client_(std::move(client)), dns_(dns) {
@@ -74,10 +75,6 @@ Connection::Connection(UniqueFd client, DnsResolver& dns)
 }
 
 Connection::~Connection() { terminate(); }
-
-void Connection::touch() {
-    if (state_ == State::Relay) arm(kIdleTimeout);
-}
 
 void Connection::terminate() {
     if (closed_) return;
@@ -92,8 +89,13 @@ void Connection::terminate() {
 
 void Connection::expire() {
     if (closed_) return;
-    if (state_ == State::Connecting) replyAndClose(kRepTtlExpired);
-    else terminate();
+    if (state_ == State::Connecting) {
+        replyAndClose(kRepTtlExpired);
+    } else if (state_ == State::Resolving) {
+        replyAndClose(kRepHostUnreachable);
+    } else {
+        terminate();
+    }
 }
 
 short Connection::clientEvents() const {
@@ -123,14 +125,12 @@ void Connection::onClientEvent(short revents) {
             return;
         }
     }
-    if (revents & POLLIN) {
-        readClient();
-    } else if (revents & POLLHUP) {
-        if (toRemote_.space() == 0) {
-            terminate();
-            return;
+    if (revents & (POLLIN | POLLHUP)) {
+        if (toRemote_.space() > 0) {
+            readClient();
+        } else if (revents & POLLHUP) {
+            clientEof_ = true;
         }
-        readClient();
     }
     if (!closed_ && (revents & POLLOUT)) writeClient();
     afterEvent();
@@ -149,14 +149,12 @@ void Connection::onRemoteEvent(int fd, short revents) {
             return;
         }
     }
-    if (revents & POLLIN) {
-        readRemote();
-    } else if (revents & POLLHUP) {
-        if (toClient_.space() == 0) {
-            terminate();
-            return;
+    if (revents & (POLLIN | POLLHUP)) {
+        if (toClient_.space() > 0) {
+            readRemote();
+        } else if (revents & POLLHUP) {
+            remoteEof_ = true;
         }
-        readRemote();
     }
     if (!closed_ && (revents & POLLOUT)) writeRemote();
     afterEvent();
@@ -190,7 +188,12 @@ bool Connection::parseGreeting() {
         kVersion, static_cast<uint8_t>(noAuth ? kMethodNoAuth : kMethodNoneAcceptable)};
     toClient_.append(rep, kGreetingFixedSize);
     toRemote_.consume(kGreetingFixedSize + methods);
-    state_ = noAuth ? State::Request : State::Closing;
+    if (noAuth) {
+        state_ = State::Request;
+    } else {
+        state_ = State::Closing;
+        arm(kReplyTimeout);
+    }
     return noAuth;
 }
 
@@ -199,6 +202,10 @@ void Connection::parseRequest() {
     const uint8_t* p = toRemote_.data();
     if (p[0] != kVersion) {
         terminate();
+        return;
+    }
+    if (p[2] != 0) {
+        replyAndClose(kRepGeneralFailure);
         return;
     }
     const uint8_t cmd = p[1];
@@ -243,6 +250,7 @@ void Connection::parseRequest() {
     }
 
     state_ = State::Resolving;
+    arm(kResolveTimeout);
     const int id = dns_.resolve(host, [this](bool ok, uint32_t ip) {
         dnsId_ = -1;
         onResolved(ok, ip);
@@ -300,7 +308,7 @@ void Connection::onConnected() {
     ::getsockname(remote_.get(), reinterpret_cast<sockaddr*>(&a), &len);
     putReply(kRepSucceeded, &a);
     state_ = State::Relay;
-    arm(kIdleTimeout);
+    deadline_ = Clock::time_point::max();
     afterEvent();
 }
 
@@ -321,6 +329,7 @@ void Connection::replyAndClose(uint8_t rep) {
         dnsId_ = -1;
     }
     state_ = State::Closing;
+    arm(kReplyTimeout);
 }
 
 void Connection::readClient() {
@@ -328,11 +337,17 @@ void Connection::readClient() {
     ssize_t n = ::recv(client_.get(), toRemote_.writePtr(), toRemote_.space(), 0);
     if (n > 0) {
         toRemote_.commit(static_cast<size_t>(n));
-        touch();
         if (state_ == State::Greeting || state_ == State::Request) parseHandshake();
     } else if (n == 0) {
-        if (state_ == State::Greeting || state_ == State::Request) terminate();
-        else clientEof_ = true;
+        clientEof_ = true;
+        if (state_ == State::Greeting || state_ == State::Request) {
+            if (toClient_.empty()) {
+                terminate();
+            } else {
+                state_ = State::Closing;
+                arm(kReplyTimeout);
+            }
+        }
     } else if (!retry(errno)) {
         terminate();
     }
@@ -343,7 +358,6 @@ void Connection::writeClient() {
     ssize_t n = ::send(client_.get(), toClient_.data(), toClient_.size(), MSG_NOSIGNAL);
     if (n > 0) {
         toClient_.consume(static_cast<size_t>(n));
-        touch();
     } else if (!retry(errno)) {
         terminate();
     }
@@ -354,7 +368,6 @@ void Connection::readRemote() {
     ssize_t n = ::recv(remote_.get(), toClient_.writePtr(), toClient_.space(), 0);
     if (n > 0) {
         toClient_.commit(static_cast<size_t>(n));
-        touch();
     } else if (n == 0) {
         remoteEof_ = true;
     } else if (!retry(errno)) {
@@ -367,12 +380,10 @@ void Connection::writeRemote() {
     ssize_t n = ::send(remote_.get(), toRemote_.data(), toRemote_.size(), MSG_NOSIGNAL);
     if (n > 0) {
         toRemote_.consume(static_cast<size_t>(n));
-        touch();
     } else if (!retry(errno)) {
         terminate();
     }
 }
-
 
 void Connection::afterEvent() {
     if (closed_) return;
