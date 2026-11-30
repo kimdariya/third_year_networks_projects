@@ -23,18 +23,18 @@ private:
         Connection* conn;
     };
 
-    void buildPollSet(bool acceptNew);
+    void buildPollSet(bool acceptNew, Clock::time_point now);
     void dispatch();
     void acceptClient();
-    void closeExpired();
-    void sweep();
-    int pollTimeoutMs() const;
+    void maintainConnections(Clock::time_point now);
+    int pollTimeoutMs(Clock::time_point now) const;
 
     UniqueFd listen_;
     DnsResolver dns_;
     std::vector<std::unique_ptr<Connection>> conns_;
     size_t maxConns_ = 1;
     bool acceptPaused_ = false;
+    Clock::time_point acceptRetryAt_ = Clock::time_point::max();
     Clock::time_point stopDeadline_ = Clock::time_point::max();
     std::vector<pollfd> pfds_;
     std::vector<Entry> entries_;

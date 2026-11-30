@@ -61,6 +61,8 @@ private:
     Buffer toClient_;
     bool clientEof_ = false;
     bool remoteEof_ = false;
+    bool clientHangup_ = false;
+    bool remoteHangup_ = false;
     bool remoteWrShut_ = false;
     bool clientWrShut_ = false;
     bool closed_ = false;

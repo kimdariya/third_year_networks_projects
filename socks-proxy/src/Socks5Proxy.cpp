@@ -20,6 +20,7 @@ constexpr rlim_t kFdReserve = 32;
 constexpr int kBacklog = 128;
 constexpr rlim_t kFdsPerConnection = 2;
 constexpr int kDrainMs = 5000;
+constexpr int kAcceptRetryMs = 200;
 constexpr long long kPollMsCap = 1LL << 30;
 
 volatile std::sig_atomic_t g_stop = 0;
@@ -60,10 +61,10 @@ long long remainingMs(Socks5Proxy::Clock::time_point deadline, Socks5Proxy::Cloc
     return ms < 0 ? 0 : ms + 1;
 }
 
-}
+} 
 
 Socks5Proxy::Socks5Proxy(uint16_t port, const std::string& dnsServer)
-    : maxConns_(connectionLimit()), dns_(dnsServer) { 
+    : maxConns_(connectionLimit()), dns_(dnsServer) {
     ::signal(SIGPIPE, SIG_IGN);
     installStopHandlers();
 
@@ -91,30 +92,31 @@ Socks5Proxy::Socks5Proxy(uint16_t port, const std::string& dnsServer)
 void Socks5Proxy::run() {
     bool stopping = false;
     while (true) {
+        const auto now = Clock::now();
         if (!stopping && g_stop != 0) {
             stopping = true;
-            stopDeadline_ = Clock::now() + std::chrono::milliseconds(kDrainMs);
+            stopDeadline_ = now + std::chrono::milliseconds(kDrainMs);
             std::fprintf(stderr, "draining %zu connection(s)\n", conns_.size());
         }
-        if (stopping && (conns_.empty() || Clock::now() >= stopDeadline_)) break;
+        if (stopping && (conns_.empty() || now >= stopDeadline_)) break;
 
-        buildPollSet(!stopping);
-        const int rc = ::poll(pfds_.data(), pfds_.size(), pollTimeoutMs());
+        buildPollSet(!stopping, now);
+        const int rc = ::poll(pfds_.data(), pfds_.size(), pollTimeoutMs(Clock::now()));
         if (rc < 0) {
             if (errno == EINTR) continue;
             throw std::runtime_error("poll failed");
         }
         dispatch();
         dns_.expireOld();
-        closeExpired();
-        sweep();
+        maintainConnections(Clock::now());
     }
     std::fprintf(stderr, "stopped\n");
 }
 
-int Socks5Proxy::pollTimeoutMs() const {
-    const auto now = Clock::now();
+int Socks5Proxy::pollTimeoutMs(Clock::time_point now) const {
     long long ms = remainingMs(stopDeadline_, now);
+    const long long retryLeft = remainingMs(acceptRetryAt_, now);
+    if (retryLeft >= 0) ms = ms < 0 ? retryLeft : std::min(ms, retryLeft);
     const int dnsMs = dns_.timeoutMs();
     if (dnsMs >= 0) ms = ms < 0 ? dnsMs : std::min(ms, static_cast<long long>(dnsMs));
     for (const auto& c : conns_) {
@@ -124,9 +126,14 @@ int Socks5Proxy::pollTimeoutMs() const {
     return ms < 0 ? -1 : static_cast<int>(std::min(ms, kPollMsCap));
 }
 
-void Socks5Proxy::buildPollSet(bool acceptNew) {
+void Socks5Proxy::buildPollSet(bool acceptNew, Clock::time_point now) {
     pfds_.clear();
     entries_.clear();
+    if (acceptPaused_ && now >= acceptRetryAt_) {
+        acceptPaused_ = false;
+        acceptRetryAt_ = Clock::time_point::max();
+    }
+
     auto add = [&](int fd, short ev, Kind kind, Connection* c) {
         pfds_.push_back({ev ? fd : -1, ev, 0});
         entries_.push_back({kind, c});
@@ -160,7 +167,10 @@ void Socks5Proxy::acceptClient() {
         int fd = ::accept(listen_.get(), nullptr, nullptr);
         if (fd < 0) {
             if (errno == EINTR) continue;
-            if (errno == EMFILE || errno == ENFILE) acceptPaused_ = true;
+            if (errno == EMFILE || errno == ENFILE) {
+                acceptPaused_ = true;
+                acceptRetryAt_ = Clock::now() + std::chrono::milliseconds(kAcceptRetryMs);
+            }
             return;
         }
         if (!setNonBlock(fd)) {
@@ -171,22 +181,19 @@ void Socks5Proxy::acceptClient() {
     }
 }
 
-void Socks5Proxy::closeExpired() {
-    const auto now = Clock::now();
-    for (auto& c : conns_) {
-        if (c->expired(now)) c->expire();
-    }
-}
-
-void Socks5Proxy::sweep() {
+void Socks5Proxy::maintainConnections(Clock::time_point now) {
     const size_t before = conns_.size();
     for (size_t i = 0; i < conns_.size();) {
+        if (conns_[i]->expired(now)) conns_[i]->expire();
         if (conns_[i]->closed()) {
             conns_[i] = std::move(conns_.back());
             conns_.pop_back();
         } else {
-            i++;
+            ++i;
         }
     }
-    if (conns_.size() != before) acceptPaused_ = false;
+    if (conns_.size() != before) {
+        acceptPaused_ = false;
+        acceptRetryAt_ = Clock::time_point::max();
+    }
 }

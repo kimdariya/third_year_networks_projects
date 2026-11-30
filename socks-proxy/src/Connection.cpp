@@ -49,7 +49,7 @@ uint8_t replyFromErrno(int e) {
         case ENETUNREACH: return kRepNetworkUnreachable;
         case EHOSTUNREACH: return kRepHostUnreachable;
         case ECONNREFUSED: return kRepConnectionRefused;
-        case ETIMEDOUT: return kRepTtlExpired;
+        case ETIMEDOUT: return kRepHostUnreachable;
         default: return kRepGeneralFailure;
     }
 }
@@ -67,7 +67,7 @@ bool failed(int fd) {
     return err != 0;
 }
 
-} 
+}
 
 Connection::Connection(UniqueFd client, DnsResolver& dns)
     : client_(std::move(client)), dns_(dns) {
@@ -101,7 +101,7 @@ void Connection::expire() {
 short Connection::clientEvents() const {
     if (state_ == State::Closing) return POLLOUT;
     short ev = 0;
-    if (!clientEof_ && toRemote_.space() > 0) ev |= POLLIN;
+    if ((!clientEof_ || clientHangup_) && toRemote_.space() > 0) ev |= POLLIN;
     if (!toClient_.empty()) ev |= POLLOUT;
     return ev;
 }
@@ -111,7 +111,7 @@ short Connection::remoteEvents() const {
     if (state_ == State::Connecting) return POLLOUT;
     short ev = 0;
     if (state_ == State::Relay) {
-        if (!remoteEof_ && toClient_.space() > 0) ev |= POLLIN;
+        if ((!remoteEof_ || remoteHangup_) && toClient_.space() > 0) ev |= POLLIN;
         if (!toRemote_.empty()) ev |= POLLOUT;
     }
     return ev;
@@ -119,17 +119,22 @@ short Connection::remoteEvents() const {
 
 void Connection::onClientEvent(short revents) {
     if (closed_) return;
+    if (state_ == State::Closing && (revents & (POLLERR | POLLHUP))) {
+        terminate();
+        return;
+    }
     if (revents & POLLERR) {
         if (failed(client_.get())) {
             terminate();
             return;
         }
     }
-    if (revents & (POLLIN | POLLHUP)) {
+    if (revents & POLLHUP) {
+        clientHangup_ = true;
+    }
+    if ((revents & (POLLIN | POLLHUP)) || clientHangup_) {
         if (toRemote_.space() > 0) {
             readClient();
-        } else if (revents & POLLHUP) {
-            clientEof_ = true;
         }
     }
     if (!closed_ && (revents & POLLOUT)) writeClient();
@@ -149,11 +154,12 @@ void Connection::onRemoteEvent(int fd, short revents) {
             return;
         }
     }
-    if (revents & (POLLIN | POLLHUP)) {
+    if (revents & POLLHUP) {
+        remoteHangup_ = true;
+    }
+    if ((revents & (POLLIN | POLLHUP)) || remoteHangup_) {
         if (toClient_.space() > 0) {
             readRemote();
-        } else if (revents & POLLHUP) {
-            remoteEof_ = true;
         }
     }
     if (!closed_ && (revents & POLLOUT)) writeRemote();
@@ -340,6 +346,7 @@ void Connection::readClient() {
         if (state_ == State::Greeting || state_ == State::Request) parseHandshake();
     } else if (n == 0) {
         clientEof_ = true;
+        clientHangup_ = false;
         if (state_ == State::Greeting || state_ == State::Request) {
             if (toClient_.empty()) {
                 terminate();
@@ -370,6 +377,7 @@ void Connection::readRemote() {
         toClient_.commit(static_cast<size_t>(n));
     } else if (n == 0) {
         remoteEof_ = true;
+        remoteHangup_ = false;
     } else if (!retry(errno)) {
         terminate();
     }
@@ -393,11 +401,17 @@ void Connection::afterEvent() {
     }
     if (state_ != State::Relay) return;
     if (clientEof_ && toRemote_.empty() && !remoteWrShut_) {
-        ::shutdown(remote_.get(), SHUT_WR);
+        if (::shutdown(remote_.get(), SHUT_WR) < 0 && errno != ENOTCONN) {
+            terminate();
+            return;
+        }
         remoteWrShut_ = true;
     }
     if (remoteEof_ && toClient_.empty() && !clientWrShut_) {
-        ::shutdown(client_.get(), SHUT_WR);
+        if (::shutdown(client_.get(), SHUT_WR) < 0 && errno != ENOTCONN) {
+            terminate();
+            return;
+        }
         clientWrShut_ = true;
     }
     if (remoteWrShut_ && clientWrShut_) terminate();

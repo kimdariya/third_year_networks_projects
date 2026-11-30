@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -18,8 +19,8 @@ constexpr long kMaxResponse = 512;
 constexpr long kMaxName = 253;
 constexpr long kMaxLabel = 63;
 constexpr int kMaxAttempts = 3;
-constexpr int kRetransmitMs = 2000;
-constexpr int kTimeoutMs = 6500;
+constexpr int kAttemptTimeoutMs = 2000;
+constexpr int kMaxCnameHops = 16;
 constexpr int kIdSpace = 1 << 16;
 constexpr int kNoPendingQuery = -1;
 
@@ -28,6 +29,7 @@ constexpr long kMaxCacheTtlSec = 300;
 
 constexpr uint16_t kDnsPort = 53;
 constexpr uint16_t kTypeA = 1;
+constexpr uint16_t kTypeCNAME = 5;
 constexpr uint16_t kClassIn = 1;
 constexpr uint16_t kQueryFlags = 0x0100;
 
@@ -45,6 +47,8 @@ constexpr size_t kTtlOffset = 4;
 constexpr size_t kRdLengthOffset = 8;
 constexpr size_t kIPv4Size = 4;
 constexpr uint8_t kPointerMask = 0xC0;
+
+enum class AnswerStatus { Ok, Error, Ignore };
 
 std::string canonical(const std::string& host) {
     std::string out;
@@ -83,31 +87,33 @@ sockaddr_in loadNameserver(const std::string& dnsServer) {
 
     if (!dnsServer.empty()) {
         size_t colon = dnsServer.find(':');
-        std::string ipStr = (colon == std::string::npos) ? dnsServer : dnsServer.substr(0, colon);
+        if (colon == std::string::npos) {
+            throw std::invalid_argument("DNS server must be in IPv4:port format");
+        }
+        std::string ipStr = dnsServer.substr(0, colon);
         in_addr addr{};
         if (inet_pton(AF_INET, ipStr.c_str(), &addr) != 1) {
             throw std::invalid_argument("invalid DNS server address");
         }
         a.sin_addr = addr;
-        if (colon != std::string::npos) {
-            std::string portStr = dnsServer.substr(colon + 1);
-            if (portStr.empty()) {
+
+        std::string portStr = dnsServer.substr(colon + 1);
+        if (portStr.empty()) {
+            throw std::invalid_argument("invalid DNS server port");
+        }
+        for (unsigned char ch : portStr) {
+            if (!std::isdigit(ch)) {
                 throw std::invalid_argument("invalid DNS server port");
             }
-            for (unsigned char ch : portStr) {
-                if (!std::isdigit(ch)) {
-                    throw std::invalid_argument("invalid DNS server port");
-                }
-            }
-            try {
-                int port = std::stoi(portStr);
-                if (port <= 0 || port > 65535) {
-                    throw std::invalid_argument("invalid DNS server port");
-                }
-                a.sin_port = htons(static_cast<uint16_t>(port));
-            } catch (const std::exception&) {
+        }
+        try {
+            int port = std::stoi(portStr);
+            if (port <= 0 || port > 65535) {
                 throw std::invalid_argument("invalid DNS server port");
             }
+            a.sin_port = htons(static_cast<uint16_t>(port));
+        } catch (const std::exception&) {
+            throw std::invalid_argument("invalid DNS server port");
         }
         return a;
     }
@@ -201,34 +207,58 @@ bool matchesQuestion(const uint8_t* r, long n, const std::string& host, long& p)
     return qtype == kTypeA && qclass == kClassIn;
 }
 
-bool parseAnswer(const uint8_t* r, long n, const std::string& host, uint32_t& ip, long& ttl) {
+AnswerStatus parseAnswer(const uint8_t* r, long n, const std::string& host,
+                         uint32_t& ip, long& ttl) {
     const long header = static_cast<long>(kHeaderSize);
-    if (n < header) return false;
-    if (!(r[kFlagsOffset] & kResponseFlag) || (r[kRcodeOffset] & kRcodeMask) != 0) return false;
+    if (n < header) return AnswerStatus::Ignore;
+    if (!(r[kFlagsOffset] & kResponseFlag)) return AnswerStatus::Ignore;
 
-    long p = header;
-    if (!matchesQuestion(r, n, host, p)) return false;
+    long afterQ = header;
+    if (!matchesQuestion(r, n, host, afterQ)) return AnswerStatus::Ignore;
+
+    const uint8_t rcode = r[kRcodeOffset] & kRcodeMask;
+    if (rcode != 0) return AnswerStatus::Error;
 
     const int anCount = get16(r, kAnCountOffset);
-    for (int i = 0; i < anCount; i++) {
-        std::string rrName;
-        if (!readName(r, n, p, rrName)) return false;
-        if (p + static_cast<long>(kAnswerFixedSize) > n) return false;
-        const uint16_t type = get16(r, static_cast<size_t>(p));
-        const uint16_t rrClass = get16(r, static_cast<size_t>(p + 2));
-        const long rdLen = get16(r, static_cast<size_t>(p + static_cast<long>(kRdLengthOffset)));
-        const long rdata = p + static_cast<long>(kAnswerFixedSize);
-        if (rdata + rdLen > n) return false;
+    std::string target = host;
+    long minTtl = -1;
 
-        if (rrName == host && type == kTypeA && rrClass == kClassIn &&
-            rdLen == static_cast<long>(kIPv4Size)) {
-            std::memcpy(&ip, r + rdata, kIPv4Size);
-            ttl = static_cast<long>(get32(r, static_cast<size_t>(p + static_cast<long>(kTtlOffset))));
-            return true;
+    for (int hop = 0; hop <= kMaxCnameHops; hop++) {
+        bool cnameAdvanced = false;
+        long p = afterQ;
+        for (int i = 0; i < anCount; i++) {
+            std::string rrName;
+            if (!readName(r, n, p, rrName)) return AnswerStatus::Error;
+            if (p + static_cast<long>(kAnswerFixedSize) > n) return AnswerStatus::Error;
+            const uint16_t type = get16(r, static_cast<size_t>(p));
+            const uint16_t rrClass = get16(r, static_cast<size_t>(p + 2));
+            const long rdLen = get16(r, static_cast<size_t>(p + static_cast<long>(kRdLengthOffset)));
+            const long rdata = p + static_cast<long>(kAnswerFixedSize);
+            if (rdata + rdLen > n) return AnswerStatus::Error;
+
+            const long rrTtl =
+                static_cast<long>(get32(r, static_cast<size_t>(p + static_cast<long>(kTtlOffset))));
+
+            if (rrName == target && type == kTypeA && rrClass == kClassIn &&
+                rdLen == static_cast<long>(kIPv4Size)) {
+                std::memcpy(&ip, r + rdata, kIPv4Size);
+                ttl = (minTtl < 0) ? rrTtl : std::min(minTtl, rrTtl);
+                return AnswerStatus::Ok;
+            }
+            if (rrName == target && type == kTypeCNAME && rrClass == kClassIn) {
+                long cnameOff = rdata;
+                std::string nextTarget;
+                if (readName(r, rdata + rdLen, cnameOff, nextTarget) && !nextTarget.empty()) {
+                    target = nextTarget;
+                    minTtl = (minTtl < 0) ? rrTtl : std::min(minTtl, rrTtl);
+                    cnameAdvanced = true;
+                }
+            }
+            p = rdata + rdLen;
         }
-        p = rdata + rdLen;
+        if (!cnameAdvanced) break;
     }
-    return false;
+    return AnswerStatus::Error;
 }
 
 }
@@ -242,10 +272,13 @@ DnsResolver::DnsResolver(const std::string& dnsServer) : server_(loadNameserver(
     sock_.reset(fd);
 }
 
-void DnsResolver::sendQuery(Pending& p) {
-    ::sendto(sock_.get(), p.query.data(), p.query.size(), 0,
-             reinterpret_cast<const sockaddr*>(&server_), sizeof server_);
+bool DnsResolver::sendQuery(Pending& p) {
+    ssize_t sent = ::sendto(sock_.get(), p.query.data(), p.query.size(), 0,
+                            reinterpret_cast<const sockaddr*>(&server_), sizeof server_);
     p.sentAt = Clock::now();
+    if (sent == static_cast<ssize_t>(p.query.size())) return true;
+    if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return true;
+    return false;
 }
 
 int DnsResolver::resolve(const std::string& host, Callback cb) {
@@ -274,10 +307,13 @@ int DnsResolver::resolve(const std::string& host, Callback cb) {
     p.cb = std::move(cb);
     p.query = std::move(q);
     p.host = name;
-    p.deadline = Clock::now() + std::chrono::milliseconds(kTimeoutMs);
     p.attempts = 1;
 
-    sendQuery(p);
+    if (!sendQuery(p)) {
+        p.cb(false, 0);
+        return kNoPendingQuery;
+    }
+
     pending_[id] = std::move(p);
     return id;
 }
@@ -306,48 +342,58 @@ void DnsResolver::onReadable() {
     const uint16_t id = get16(r, 0);
     auto it = pending_.find(id);
     if (it == pending_.end()) return;
+
     const std::string host = it->second.host;
     uint32_t ip = 0;
     long ttl = 0;
-    if (!parseAnswer(r, n, host, ip, ttl)) return;
+    const AnswerStatus st = parseAnswer(r, n, host, ip, ttl);
+    if (st == AnswerStatus::Ignore) return;
+
     Callback cb = std::move(it->second.cb);
     pending_.erase(it);
-    remember(host, ip, ttl);
-    cb(true, ip);
+    if (st == AnswerStatus::Ok) {
+        remember(host, ip, ttl);
+        cb(true, ip);
+    } else {
+        cb(false, 0);
+    }
 }
 
 void DnsResolver::expireOld() {
     if (pending_.empty()) return;
     const auto now = Clock::now();
-    std::vector<Callback> expired;
+    const auto attemptTimeout = std::chrono::milliseconds(kAttemptTimeoutMs);
+    std::vector<Callback> failed;
+
     for (auto it = pending_.begin(); it != pending_.end();) {
         Pending& p = it->second;
-        if (p.deadline <= now) {
-            expired.push_back(std::move(p.cb));
-            it = pending_.erase(it);
-        } else if (p.attempts < kMaxAttempts &&
-                   now - p.sentAt >= std::chrono::milliseconds(kRetransmitMs)) {
-            p.attempts++;
-            sendQuery(p);
-            ++it;
+        if (now - p.sentAt >= attemptTimeout) {
+            if (p.attempts < kMaxAttempts) {
+                p.attempts++;
+                if (!sendQuery(p)) {
+                    failed.push_back(std::move(p.cb));
+                    it = pending_.erase(it);
+                    continue;
+                }
+                ++it;
+            } else {
+                failed.push_back(std::move(p.cb));
+                it = pending_.erase(it);
+            }
         } else {
             ++it;
         }
     }
-    for (auto& cb : expired) cb(false, 0);
+    for (auto& cb : failed) cb(false, 0);
 }
 
 int DnsResolver::timeoutMs() const {
     if (pending_.empty()) return -1;
     const auto now = Clock::now();
+    const auto attemptTimeout = std::chrono::milliseconds(kAttemptTimeoutMs);
     auto nearest = Clock::time_point::max();
     for (const auto& kv : pending_) {
-        const Pending& p = kv.second;
-        nearest = std::min(nearest, p.deadline);
-        if (p.attempts < kMaxAttempts) {
-            const auto retrans = p.sentAt + std::chrono::milliseconds(kRetransmitMs);
-            nearest = std::min(nearest, retrans);
-        }
+        nearest = std::min(nearest, kv.second.sentAt + attemptTimeout);
     }
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(nearest - now).count();
     return ms < 0 ? 0 : static_cast<int>(ms) + 1;

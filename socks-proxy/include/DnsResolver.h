@@ -31,7 +31,6 @@ private:
         std::vector<uint8_t> query;
         std::string host;
         Clock::time_point sentAt;
-        Clock::time_point deadline;
         int attempts = 1;
     };
 
@@ -40,7 +39,7 @@ private:
         Clock::time_point expires{};
     };
 
-    void sendQuery(Pending& p);
+    bool sendQuery(Pending& p);
     void remember(const std::string& host, uint32_t ip, long ttl);
 
     UniqueFd sock_;
