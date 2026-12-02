@@ -64,7 +64,7 @@ long long remainingMs(Socks5Proxy::Clock::time_point deadline, Socks5Proxy::Cloc
 } 
 
 Socks5Proxy::Socks5Proxy(uint16_t port, const std::string& dnsServer)
-    : maxConns_(connectionLimit()), dns_(dnsServer) {
+    : dns_(dnsServer), maxConns_(connectionLimit()) {
     ::signal(SIGPIPE, SIG_IGN);
     installStopHandlers();
 
@@ -113,22 +113,10 @@ void Socks5Proxy::run() {
     std::fprintf(stderr, "stopped\n");
 }
 
-int Socks5Proxy::pollTimeoutMs(Clock::time_point now) const {
-    long long ms = remainingMs(stopDeadline_, now);
-    const long long retryLeft = remainingMs(acceptRetryAt_, now);
-    if (retryLeft >= 0) ms = ms < 0 ? retryLeft : std::min(ms, retryLeft);
-    const int dnsMs = dns_.timeoutMs();
-    if (dnsMs >= 0) ms = ms < 0 ? dnsMs : std::min(ms, static_cast<long long>(dnsMs));
-    for (const auto& c : conns_) {
-        const long long left = remainingMs(c->deadline(), now);
-        if (left >= 0) ms = ms < 0 ? left : std::min(ms, left);
-    }
-    return ms < 0 ? -1 : static_cast<int>(std::min(ms, kPollMsCap));
-}
-
 void Socks5Proxy::buildPollSet(bool acceptNew, Clock::time_point now) {
     pfds_.clear();
     entries_.clear();
+    nextConnDeadline_ = Clock::time_point::max();
     if (acceptPaused_ && now >= acceptRetryAt_) {
         acceptPaused_ = false;
         acceptRetryAt_ = Clock::time_point::max();
@@ -143,9 +131,21 @@ void Socks5Proxy::buildPollSet(bool acceptNew, Clock::time_point now) {
     add(listen_.get(), canAccept ? POLLIN : 0, Kind::Listen, nullptr);
     add(dns_.fd(), POLLIN, Kind::Dns, nullptr);
     for (auto& c : conns_) {
+        if (c->deadline() < nextConnDeadline_) nextConnDeadline_ = c->deadline();
         add(c->clientFd(), c->clientEvents(), Kind::Client, c.get());
         if (c->remoteFd() >= 0) add(c->remoteFd(), c->remoteEvents(), Kind::Remote, c.get());
     }
+}
+
+int Socks5Proxy::pollTimeoutMs(Clock::time_point now) const {
+    long long ms = remainingMs(stopDeadline_, now);
+    const long long retryLeft = remainingMs(acceptRetryAt_, now);
+    if (retryLeft >= 0) ms = ms < 0 ? retryLeft : std::min(ms, retryLeft);
+    const int dnsMs = dns_.timeoutMs();
+    if (dnsMs >= 0) ms = ms < 0 ? dnsMs : std::min(ms, static_cast<long long>(dnsMs));
+    const long long connLeft = remainingMs(nextConnDeadline_, now);
+    if (connLeft >= 0) ms = ms < 0 ? connLeft : std::min(ms, connLeft);
+    return ms < 0 ? -1 : static_cast<int>(std::min(ms, kPollMsCap));
 }
 
 void Socks5Proxy::dispatch() {

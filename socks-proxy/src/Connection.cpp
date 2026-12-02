@@ -89,9 +89,7 @@ void Connection::terminate() {
 
 void Connection::expire() {
     if (closed_) return;
-    if (state_ == State::Connecting) {
-        replyAndClose(kRepTtlExpired);
-    } else if (state_ == State::Resolving) {
+    if (state_ == State::Connecting || state_ == State::Resolving) {
         replyAndClose(kRepHostUnreachable);
     } else {
         terminate();
@@ -129,12 +127,11 @@ void Connection::onClientEvent(short revents) {
             return;
         }
     }
-    if (revents & POLLHUP) {
-        clientHangup_ = true;
-    }
     if ((revents & (POLLIN | POLLHUP)) || clientHangup_) {
         if (toRemote_.space() > 0) {
             readClient();
+        } else if (revents & POLLHUP) {
+            clientHangup_ = true;
         }
     }
     if (!closed_ && (revents & POLLOUT)) writeClient();
@@ -154,12 +151,11 @@ void Connection::onRemoteEvent(int fd, short revents) {
             return;
         }
     }
-    if (revents & POLLHUP) {
-        remoteHangup_ = true;
-    }
     if ((revents & (POLLIN | POLLHUP)) || remoteHangup_) {
         if (toClient_.space() > 0) {
             readRemote();
+        } else if (revents & POLLHUP) {
+            remoteHangup_ = true;
         }
     }
     if (!closed_ && (revents & POLLOUT)) writeRemote();

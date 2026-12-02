@@ -36,6 +36,7 @@ private:
     bool acceptPaused_ = false;
     Clock::time_point acceptRetryAt_ = Clock::time_point::max();
     Clock::time_point stopDeadline_ = Clock::time_point::max();
+    Clock::time_point nextConnDeadline_ = Clock::time_point::max();
     std::vector<pollfd> pfds_;
     std::vector<Entry> entries_;
 };

@@ -273,12 +273,13 @@ DnsResolver::DnsResolver(const std::string& dnsServer) : server_(loadNameserver(
 }
 
 bool DnsResolver::sendQuery(Pending& p) {
-    ssize_t sent = ::sendto(sock_.get(), p.query.data(), p.query.size(), 0,
-                            reinterpret_cast<const sockaddr*>(&server_), sizeof server_);
+    ssize_t sent = -1;
+    do {
+        sent = ::sendto(sock_.get(), p.query.data(), p.query.size(), 0,
+                        reinterpret_cast<const sockaddr*>(&server_), sizeof server_);
+    } while (sent < 0 && errno == EINTR);
     p.sentAt = Clock::now();
-    if (sent == static_cast<ssize_t>(p.query.size())) return true;
-    if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return true;
-    return false;
+    return sent == static_cast<ssize_t>(p.query.size());
 }
 
 int DnsResolver::resolve(const std::string& host, Callback cb) {
