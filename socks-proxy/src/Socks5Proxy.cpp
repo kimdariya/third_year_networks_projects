@@ -22,6 +22,7 @@ constexpr rlim_t kFdsPerConnection = 2;
 constexpr int kDrainMs = 5000;
 constexpr int kAcceptRetryMs = 200;
 constexpr long long kPollMsCap = 1LL << 30;
+constexpr size_t kMaxAcceptPerIter = 64;
 
 volatile std::sig_atomic_t g_stop = 0;
 
@@ -163,7 +164,8 @@ void Socks5Proxy::dispatch() {
 }
 
 void Socks5Proxy::acceptClient() {
-    while (conns_.size() < maxConns_) {
+    size_t accepted = 0;
+    while (accepted < kMaxAcceptPerIter && conns_.size() < maxConns_) {
         int fd = ::accept(listen_.get(), nullptr, nullptr);
         if (fd < 0) {
             if (errno == EINTR) continue;
@@ -178,6 +180,7 @@ void Socks5Proxy::acceptClient() {
             continue;
         }
         conns_.push_back(std::make_unique<Connection>(UniqueFd(fd), dns_));
+        ++accepted;
     }
 }
 

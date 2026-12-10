@@ -252,11 +252,12 @@ void Connection::parseRequest() {
     }
 
     state_ = State::Resolving;
-    arm(kResolveTimeout);
+    deadline_ = Clock::time_point::max();
     const int id = dns_.resolve(host, [this](bool ok, uint32_t ip) {
         dnsId_ = -1;
         onResolved(ok, ip);
     });
+
 
     if (id >= 0) {
         dnsId_ = id;

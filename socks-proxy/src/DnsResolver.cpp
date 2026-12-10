@@ -222,39 +222,48 @@ AnswerStatus parseAnswer(const uint8_t* r, long n, const std::string& host,
     const int anCount = get16(r, kAnCountOffset);
     std::string target = host;
     long minTtl = -1;
+    uint32_t foundIp = 0;
+    bool hasIp = false;
 
     for (int hop = 0; hop <= kMaxCnameHops; hop++) {
         bool cnameAdvanced = false;
         long p = afterQ;
         for (int i = 0; i < anCount; i++) {
             std::string rrName;
-            if (!readName(r, n, p, rrName)) return AnswerStatus::Error;
-            if (p + static_cast<long>(kAnswerFixedSize) > n) return AnswerStatus::Error;
+            if (!readName(r, n, p, rrName)) break;
+            if (p + static_cast<long>(kAnswerFixedSize) > n) break;
             const uint16_t type = get16(r, static_cast<size_t>(p));
             const uint16_t rrClass = get16(r, static_cast<size_t>(p + 2));
             const long rdLen = get16(r, static_cast<size_t>(p + static_cast<long>(kRdLengthOffset)));
             const long rdata = p + static_cast<long>(kAnswerFixedSize);
-            if (rdata + rdLen > n) return AnswerStatus::Error;
+            if (rdata + rdLen > n) break;
 
             const long rrTtl =
                 static_cast<long>(get32(r, static_cast<size_t>(p + static_cast<long>(kTtlOffset))));
 
             if (rrName == target && type == kTypeA && rrClass == kClassIn &&
                 rdLen == static_cast<long>(kIPv4Size)) {
-                std::memcpy(&ip, r + rdata, kIPv4Size);
-                ttl = (minTtl < 0) ? rrTtl : std::min(minTtl, rrTtl);
-                return AnswerStatus::Ok;
+                std::memcpy(&foundIp, r + rdata, kIPv4Size);
+                minTtl = (minTtl < 0) ? rrTtl : std::min(minTtl, rrTtl);
+                hasIp = true;
+                break;
             }
             if (rrName == target && type == kTypeCNAME && rrClass == kClassIn) {
                 long cnameOff = rdata;
                 std::string nextTarget;
-                if (readName(r, rdata + rdLen, cnameOff, nextTarget) && !nextTarget.empty()) {
+                if (readName(r, rdata + rdLen, cnameOff, nextTarget) &&
+                    cnameOff == rdata + rdLen && !nextTarget.empty()) {
                     target = nextTarget;
                     minTtl = (minTtl < 0) ? rrTtl : std::min(minTtl, rrTtl);
                     cnameAdvanced = true;
                 }
             }
             p = rdata + rdLen;
+        }
+        if (hasIp) {
+            ip = foundIp;
+            ttl = minTtl;
+            return AnswerStatus::Ok;
         }
         if (!cnameAdvanced) break;
     }
