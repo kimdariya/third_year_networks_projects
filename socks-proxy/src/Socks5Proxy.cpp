@@ -164,8 +164,9 @@ void Socks5Proxy::dispatch() {
 }
 
 void Socks5Proxy::acceptClient() {
-    size_t accepted = 0;
-    while (accepted < kMaxAcceptPerIter && conns_.size() < maxConns_) {
+    size_t attempts = 0;
+    while (attempts < kMaxAcceptPerIter && conns_.size() < maxConns_) {
+        ++attempts;
         int fd = ::accept(listen_.get(), nullptr, nullptr);
         if (fd < 0) {
             if (errno == EINTR) continue;
@@ -180,7 +181,6 @@ void Socks5Proxy::acceptClient() {
             continue;
         }
         conns_.push_back(std::make_unique<Connection>(UniqueFd(fd), dns_));
-        ++accepted;
     }
 }
 

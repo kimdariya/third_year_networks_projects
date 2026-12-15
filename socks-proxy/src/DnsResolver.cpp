@@ -39,6 +39,7 @@ constexpr size_t kRcodeOffset = 3;
 constexpr size_t kQdCountOffset = 4;
 constexpr size_t kAnCountOffset = 6;
 constexpr uint8_t kResponseFlag = 0x80;
+constexpr uint8_t kTruncatedFlag = 0x02;
 constexpr uint8_t kRcodeMask = 0x0F;
 
 constexpr size_t kQuestionFixedSize = 4;
@@ -159,21 +160,29 @@ bool buildQuery(uint16_t id, const std::string& host, std::vector<uint8_t>& q) {
     return q.size() <= static_cast<size_t>(kMaxResponse);
 }
 
-bool readName(const uint8_t* r, long n, long& p, std::string& out) {
+bool readName(const uint8_t* r, long n, long& p, std::string& out,
+              bool* incomplete = nullptr) {
+    if (incomplete) *incomplete = false;
     out.clear();
     long cur = p;
     bool jumped = false;
     int jumps = 0;
 
     while (true) {
-        if (cur < 0 || cur >= n) return false;
+        if (cur < 0 || cur >= n) {
+            if (incomplete && cur >= n) *incomplete = true;
+            return false;
+        }
         const uint8_t len = r[cur];
         if (len == 0) {
             if (!jumped) p = cur + 1;
             return true;
         }
         if ((len & kPointerMask) == kPointerMask) {
-            if (cur + 1 >= n) return false;
+            if (cur + 1 >= n) {
+                if (incomplete) *incomplete = true;
+                return false;
+            }
             const long offset = ((static_cast<long>(len & ~kPointerMask) << 8) | r[cur + 1]);
             if (offset >= cur || ++jumps > 16) return false;
             if (!jumped) {
@@ -185,7 +194,11 @@ bool readName(const uint8_t* r, long n, long& p, std::string& out) {
         }
         if ((len & kPointerMask) != 0) return false;
         const long label = static_cast<long>(len);
-        if (label > kMaxLabel || cur + 1 + label > n) return false;
+        if (label > kMaxLabel) return false;
+        if (cur + 1 + label > n) {
+            if (incomplete) *incomplete = true;
+            return false;
+        }
         if (!out.empty()) out.push_back('.');
         for (long i = 0; i < label; i++) {
             out.push_back(static_cast<char>(std::tolower(r[cur + 1 + i])));
@@ -220,52 +233,89 @@ AnswerStatus parseAnswer(const uint8_t* r, long n, const std::string& host,
     if (rcode != 0) return AnswerStatus::Error;
 
     const int anCount = get16(r, kAnCountOffset);
-    std::string target = host;
-    long minTtl = -1;
-    uint32_t foundIp = 0;
-    bool hasIp = false;
+    const bool isTruncated = (r[kFlagsOffset] & kTruncatedFlag) != 0;
+    struct ResourceRecord {
+        std::string owner;
+        uint16_t type;
+        long ttl;
+        uint32_t ip;
+        std::string cname;
+    };
+    std::vector<ResourceRecord> records;
 
-    for (int hop = 0; hop <= kMaxCnameHops; hop++) {
-        bool cnameAdvanced = false;
-        long p = afterQ;
-        for (int i = 0; i < anCount; i++) {
-            std::string rrName;
-            if (!readName(r, n, p, rrName)) break;
-            if (p + static_cast<long>(kAnswerFixedSize) > n) break;
-            const uint16_t type = get16(r, static_cast<size_t>(p));
-            const uint16_t rrClass = get16(r, static_cast<size_t>(p + 2));
-            const long rdLen = get16(r, static_cast<size_t>(p + static_cast<long>(kRdLengthOffset)));
-            const long rdata = p + static_cast<long>(kAnswerFixedSize);
-            if (rdata + rdLen > n) break;
+    long p = afterQ;
+    for (int i = 0; i < anCount; i++) {
+        std::string rrName;
+        bool incomplete = false;
+        if (!readName(r, n, p, rrName, &incomplete)) {
+            if (isTruncated && incomplete) break;
+            return AnswerStatus::Error;
+        }
+        if (p + static_cast<long>(kAnswerFixedSize) > n) {
+            if (isTruncated) break;
+            return AnswerStatus::Error;
+        }
+        const uint16_t type = get16(r, static_cast<size_t>(p));
+        const uint16_t rrClass = get16(r, static_cast<size_t>(p + 2));
+        const long rdLen = get16(r, static_cast<size_t>(p + static_cast<long>(kRdLengthOffset)));
+        const long rdata = p + static_cast<long>(kAnswerFixedSize);
+        if (rdata + rdLen > n) {
+            if (isTruncated) break;
+            return AnswerStatus::Error;
+        }
 
-            const long rrTtl =
-                static_cast<long>(get32(r, static_cast<size_t>(p + static_cast<long>(kTtlOffset))));
-
-            if (rrName == target && type == kTypeA && rrClass == kClassIn &&
-                rdLen == static_cast<long>(kIPv4Size)) {
-                std::memcpy(&foundIp, r + rdata, kIPv4Size);
-                minTtl = (minTtl < 0) ? rrTtl : std::min(minTtl, rrTtl);
-                hasIp = true;
-                break;
+        const long rrTtl =
+            static_cast<long>(get32(r, static_cast<size_t>(p + static_cast<long>(kTtlOffset))));
+        if (rrClass == kClassIn && type == kTypeA && rdLen == static_cast<long>(kIPv4Size)) {
+            uint32_t rrIp = 0;
+            std::memcpy(&rrIp, r + rdata, kIPv4Size);
+            records.push_back({std::move(rrName), type, rrTtl, rrIp, {}});
+        } else if (rrClass == kClassIn && type == kTypeCNAME) {
+            long cnameOff = rdata;
+            std::string cname;
+            if (!readName(r, rdata + rdLen, cnameOff, cname) ||
+                cnameOff != rdata + rdLen || cname.empty()) {
+                return AnswerStatus::Error;
             }
-            if (rrName == target && type == kTypeCNAME && rrClass == kClassIn) {
-                long cnameOff = rdata;
-                std::string nextTarget;
-                if (readName(r, rdata + rdLen, cnameOff, nextTarget) &&
-                    cnameOff == rdata + rdLen && !nextTarget.empty()) {
-                    target = nextTarget;
-                    minTtl = (minTtl < 0) ? rrTtl : std::min(minTtl, rrTtl);
-                    cnameAdvanced = true;
+            for (const ResourceRecord& existing : records) {
+                if (existing.type == kTypeCNAME && existing.owner == rrName &&
+                    existing.cname != cname) {
+                    return AnswerStatus::Error;
                 }
             }
-            p = rdata + rdLen;
+            records.push_back({std::move(rrName), type, rrTtl, 0, std::move(cname)});
+        }
+        p = rdata + rdLen;
+    }
+
+    std::string target = host;
+    long minTtl = -1;
+    for (int hop = 0; hop <= kMaxCnameHops; hop++) {
+        bool hasIp = false;
+        uint32_t foundIp = 0;
+        bool hasCname = false;
+        std::string nextTarget;
+        long cnameTtl = -1;
+        for (const ResourceRecord& record : records) {
+            if (record.owner != target) continue;
+            if (record.type == kTypeA && !hasIp) {
+                foundIp = record.ip;
+                hasIp = true;
+                minTtl = (minTtl < 0) ? record.ttl : std::min(minTtl, record.ttl);
+            } else if (record.type == kTypeCNAME) {
+                hasCname = true;
+                nextTarget = record.cname;
+                cnameTtl = (cnameTtl < 0) ? record.ttl : std::min(cnameTtl, record.ttl);
+            }
         }
         if (hasIp) {
             ip = foundIp;
             ttl = minTtl;
             return AnswerStatus::Ok;
         }
-        if (!cnameAdvanced) break;
+        if (!hasCname) break;
+        minTtl = (minTtl < 0) ? cnameTtl : std::min(minTtl, cnameTtl);
+        target = std::move(nextTarget);
     }
     return AnswerStatus::Error;
 }
