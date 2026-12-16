@@ -34,7 +34,7 @@ public:
     void removePlayer(int id);
     void setRole(int id, NodeRole role);
     StatusChange setStatus(int id, PlayerStatus status, std::string& error);
-    void steer(int id, Direction direction);
+    bool steer(int id, Direction direction);
     bool stepSnake(int playerId, Direction direction);
     void step();
     int nextStateOrder();

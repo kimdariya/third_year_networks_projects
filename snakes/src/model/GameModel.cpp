@@ -147,10 +147,11 @@ GameModel::StatusChange GameModel::setStatus(int id, PlayerStatus status, std::s
     return StatusChange::Applied;
 }
 
-void GameModel::steer(int id, Direction direction) {
+bool GameModel::steer(int id, Direction direction) {
     const Field f = field();
     for (Snake& s : snakes_)
-        if (s.playerId() == id) s.steer(direction, f);
+        if (s.playerId() == id) return s.steer(direction, f);
+    return false;
 }
 
 bool GameModel::stepSnake(int playerId, Direction direction) {
@@ -183,11 +184,9 @@ bool GameModel::stepSnake(int playerId, Direction direction) {
             ++sameHeadCount;
         }
         const auto& cells = snakes_[j].cells();
-        for (size_t k = 1; k < cells.size(); ++k) {
-            if (cells[k] == head) {
-                died = true;
-                if (j != idx) addScore(snakes_[j].playerId(), 1);
-            }
+        if (std::find(cells.begin() + 1, cells.end(), head) != cells.end()) {
+            died = true;
+            if (j != idx) addScore(snakes_[j].playerId(), 1);
         }
     }
     if (sameHeadCount > 0) addScore(playerId, sameHeadCount);
@@ -237,11 +236,9 @@ void GameModel::step() {
                 ++sameHeadCount;
             }
             const auto& cells = snakes_[j].cells();
-            for (size_t k = 1; k < cells.size(); ++k) {
-                if (cells[k] == head) {
-                    dead[i] = 1;
-                    if (i != j) addScore(snakes_[j].playerId(), 1);
-                }
+            if (std::find(cells.begin() + 1, cells.end(), head) != cells.end()) {
+                dead[i] = 1;
+                if (i != j) addScore(snakes_[j].playerId(), 1);
             }
         }
         if (sameHeadCount > 0) addScore(snakes_[i].playerId(), sameHeadCount);

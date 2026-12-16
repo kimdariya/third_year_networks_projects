@@ -52,6 +52,8 @@ private:
     int leaveStage_ = 0;
     int64_t leaveSeq_ = -1;
     Millis leaveDeadline_ = 0;
+    bool leaveStateAcked_ = false;
+    bool leaveRoleAcked_ = false;
     bool pathViz_ = false;
     std::map<Endpoint, int64_t> lastSteer_;
     std::map<Endpoint, int64_t> lastStatus_;

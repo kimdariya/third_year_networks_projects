@@ -71,38 +71,122 @@ void Messenger::transmit(const Endpoint& to, const snakes::v2::GameMessage& msg)
         return;
     }
     auto it = links_.find(to);
-    if (it != links_.end() && !msg.has_ack()) {
+    if (it != links_.end()) {
         it->second.lastSent = Clock::now();
     }
 }
 
-void Messenger::track(const Endpoint& to, const snakes::v2::GameMessage& msg) {
-    if (!needsAck(msg)) return;
-    auto seqIt = lastSentSeq_.find(to);
-    if (seqIt == lastSentSeq_.end() || msg.msg_seq() > seqIt->second) {
-        lastSentSeq_[to] = msg.msg_seq();
+bool Messenger::track(const Endpoint& to, const snakes::v2::GameMessage& msg) {
+    if (!needsAck(msg)) return true;
+
+    auto deferredForPeer = std::find_if(deferred_.begin(), deferred_.end(), [&](const auto& entry) {
+        return entry.second.to == to;
+    });
+    if (deferredForPeer != deferred_.end()) {
+        if (msg.has_ping()) return false;
+        if (replaceable(msg)) {
+            auto sameDeferred = std::find_if(deferred_.begin(), deferred_.end(), [&](const auto& entry) {
+                return entry.second.to == to && sameKind(entry.second.msg, msg);
+            });
+            if (sameDeferred != deferred_.end()) {
+                deferred_.erase(sameDeferred);
+            }
+        }
+    } else if (replaceable(msg)) {
+        auto samePending = std::find_if(pending_.begin(), pending_.end(), [&](const auto& entry) {
+            return entry.second.to == to && sameKind(entry.second.msg, msg);
+        });
+        if (samePending != pending_.end()) {
+            const Millis firstSent = samePending->second.firstSent;
+            pending_.erase(samePending);
+            const Millis now = Clock::now();
+            pending_[msg.msg_seq()] = Pending{to, msg, firstSent, now};
+            auto seqIt = lastSentSeq_.find(to);
+            if (seqIt == lastSentSeq_.end() || msg.msg_seq() > seqIt->second) {
+                lastSentSeq_[to] = msg.msg_seq();
+            }
+            return true;
+        }
     }
 
     size_t pendingToPeer = 0;
-    for (auto it = pending_.begin(); it != pending_.end(); ++it) {
-        if (it->second.to == to) {
-            ++pendingToPeer;
-            if (replaceable(msg) && sameKind(it->second.msg, msg)) {
-                const Millis now = Clock::now();
-                const Millis firstSent = it->second.firstSent;
-                pending_.erase(it);
-                pending_[msg.msg_seq()] = Pending{to, msg, firstSent, now};
-                return;
-            }
+    size_t deferredToPeer = 0;
+    for (const auto& entry : pending_)
+        if (entry.second.to == to) ++pendingToPeer;
+    for (const auto& entry : deferred_)
+        if (entry.second.to == to) ++deferredToPeer;
+
+    if (pendingToPeer + deferredToPeer >= Protocol::kMaxPendingPerPeer) {
+        if (msg.has_ping()) {
+            Logger::instance().warn("Pending queue full for peer " + to.toString());
+            return false;
         }
-    }
-    if (pendingToPeer >= Protocol::kMaxPendingPerPeer && msg.has_ping()) {
-        Logger::instance().warn("Pending queue full for peer " + to.toString());
-        return;
+        auto expendable = std::find_if(pending_.begin(), pending_.end(), [&](const auto& entry) {
+            return entry.second.to == to &&
+                   (entry.second.msg.has_ping() || replaceable(entry.second.msg));
+        });
+        if (expendable != pending_.end()) {
+            pending_.erase(expendable);
+            --pendingToPeer;
+        } else {
+            auto deferredExpendable = std::find_if(deferred_.begin(), deferred_.end(), [&](const auto& entry) {
+                return entry.second.to == to &&
+                       (entry.second.msg.has_ping() || replaceable(entry.second.msg));
+            });
+            if (deferredExpendable == deferred_.end()) {
+                Logger::instance().warn("Pending queue full for peer " + to.toString());
+                return false;
+            }
+            deferred_.erase(deferredExpendable);
+            --deferredToPeer;
+        }
     }
 
     const Millis now = Clock::now();
-    pending_[msg.msg_seq()] = Pending{to, msg, now, now};
+    if (pendingToPeer < Protocol::kMaxPendingPerPeer && deferredToPeer == 0) {
+        pending_[msg.msg_seq()] = Pending{to, msg, now, now};
+        auto seqIt = lastSentSeq_.find(to);
+        if (seqIt == lastSentSeq_.end() || msg.msg_seq() > seqIt->second) {
+            lastSentSeq_[to] = msg.msg_seq();
+        }
+    } else {
+        deferred_[msg.msg_seq()] = Pending{to, msg, now, now};
+    }
+    return true;
+}
+
+void Messenger::sendDeferred(const Endpoint& to) {
+    while (true) {
+        size_t pendingToPeer = 0;
+        for (const auto& entry : pending_)
+            if (entry.second.to == to) ++pendingToPeer;
+        if (pendingToPeer >= Protocol::kMaxPendingPerPeer) return;
+
+        auto next = std::find_if(deferred_.begin(), deferred_.end(), [&](const auto& entry) {
+            return entry.second.to == to;
+        });
+        if (next == deferred_.end()) return;
+
+        Pending pending = std::move(next->second);
+        const int64_t seq = next->first;
+        deferred_.erase(next);
+        pending.lastSent = pending.firstSent = Clock::now();
+        pending_[seq] = pending;
+        auto seqIt = lastSentSeq_.find(to);
+        if (seqIt == lastSentSeq_.end() || seq > seqIt->second) lastSentSeq_[to] = seq;
+        transmit(to, pending.msg);
+    }
+}
+
+void Messenger::cancel(int64_t seq) {
+    auto pendingIt = pending_.find(seq);
+    if (pendingIt != pending_.end()) {
+        const Endpoint to = pendingIt->second.to;
+        pending_.erase(pendingIt);
+        sendDeferred(to);
+        return;
+    }
+    deferred_.erase(seq);
 }
 
 int64_t Messenger::send(const Endpoint& to, snakes::v2::GameMessage msg, int receiverId) {
@@ -113,8 +197,9 @@ int64_t Messenger::send(const Endpoint& to, snakes::v2::GameMessage msg, int rec
     const int64_t seq = nextSeq_++;
     msg.set_msg_seq(seq);
     finalize(msg, receiverId);
-    transmit(to, msg);
-    track(to, msg);
+    if (!track(to, msg)) return -1;
+    if (!deferred_.count(seq)) transmit(to, msg);
+    else sendDeferred(to);
     return seq;
 }
 
@@ -188,13 +273,26 @@ std::optional<Messenger::Incoming> Messenger::receive() {
         if (msg.has_ack()) {
             auto pIt = pending_.find(msg.msg_seq());
             if (pIt == pending_.end() || pIt->second.to != from) continue;
-            if (msg.has_sender_id() && pIt->second.msg.has_receiver_id() &&
-                pIt->second.msg.receiver_id() != 0 && msg.sender_id() != pIt->second.msg.receiver_id()) {
+            const auto linkIt = links_.find(from);
+            const int expectedPeerId = pIt->second.msg.has_receiver_id() &&
+                                               pIt->second.msg.receiver_id() > 0
+                                           ? pIt->second.msg.receiver_id()
+                                           : (linkIt == links_.end() ? 0 : linkIt->second.peerId);
+            if (expectedPeerId > 0 &&
+                (!msg.has_sender_id() || msg.sender_id() != expectedPeerId)) {
                 continue;
             }
+            const int expectedSelfId = pIt->second.msg.has_sender_id()
+                                           ? pIt->second.msg.sender_id()
+                                           : selfId_;
+            if (expectedSelfId > 0 &&
+                (!msg.has_receiver_id() || msg.receiver_id() != expectedSelfId)) continue;
+            if (pIt->second.msg.has_join() &&
+                (!msg.has_receiver_id() || msg.receiver_id() <= 0)) continue;
             refreshLink(from, msg);
             snakes::v2::GameMessage original = std::move(pIt->second.msg);
             pending_.erase(pIt);
+            sendDeferred(from);
             return Incoming{from, std::move(msg), std::move(original)};
         }
 
@@ -207,7 +305,9 @@ std::optional<Messenger::Incoming> Messenger::receive() {
                     refreshLink(from, msg);
                     snakes::v2::GameMessage cachedReply;
                     if (cachedReply.ParseFromString(rIt->second)) {
-                        transmit(from, cachedReply);
+                        if (!cachedReply.has_error() || !deferred_.count(cachedReply.msg_seq())) {
+                            transmit(from, cachedReply);
+                        }
                     }
                     continue;
                 }
@@ -241,9 +341,10 @@ void Messenger::reject(const Incoming& in, const std::string& text) {
     e->set_request_seq(in.msg.msg_seq());
     const int targetId = in.msg.has_sender_id() ? in.msg.sender_id() : peerIdFor(in.from);
     finalize(err, targetId);
-    transmit(in.from, err);
+    if (!track(in.from, err)) return;
+    if (!deferred_.count(err.msg_seq())) transmit(in.from, err);
+    else sendDeferred(in.from);
     remember(in, err);
-    track(in.from, err);
 }
 
 void Messenger::watch(const Endpoint& peer, int peerId) {
@@ -265,10 +366,18 @@ void Messenger::unwatch(const Endpoint& peer) {
         if (it->second.to == peer) it = pending_.erase(it);
         else ++it;
     }
+    for (auto it = deferred_.begin(); it != deferred_.end();) {
+        if (it->second.to == peer) it = deferred_.erase(it);
+        else ++it;
+    }
 }
 
 void Messenger::retarget(const Endpoint& from, const Endpoint& to, int newPeerId) {
     if (!to.valid()) return;
+    if (from == to) {
+        watch(to, newPeerId);
+        return;
+    }
     const Millis now = Clock::now();
     auto it = links_.find(from);
     if (it != links_.end()) {
@@ -277,23 +386,100 @@ void Messenger::retarget(const Endpoint& from, const Endpoint& to, int newPeerId
     lastSentSeq_.erase(from);
     links_[to] = Link{newPeerId, now, now};
 
-    for (auto& kv : pending_) {
-        if (kv.second.to == from) {
-            kv.second.to = to;
-            kv.second.lastSent = now;
-            if (newPeerId > 0 && !kv.second.msg.has_join()) {
-                kv.second.msg.set_receiver_id(newPeerId);
-            }
-            transmit(to, kv.second.msg);
+    for (auto pIt = pending_.begin(); pIt != pending_.end();) {
+        if (pIt->second.to != from) {
+            ++pIt;
+            continue;
         }
+        const int64_t seq = pIt->first;
+        Pending pending = std::move(pIt->second);
+        pIt = pending_.erase(pIt);
+        pending.to = to;
+        pending.lastSent = now;
+        if (newPeerId > 0) pending.msg.set_receiver_id(newPeerId);
+
+        size_t pendingToPeer = 0;
+        for (const auto& entry : pending_)
+            if (entry.second.to == to) ++pendingToPeer;
+        const bool hasDeferred = std::any_of(deferred_.begin(), deferred_.end(), [&](const auto& entry) {
+            return entry.second.to == to;
+        });
+        size_t deferredToPeer = 0;
+        for (const auto& entry : deferred_)
+            if (entry.second.to == to) ++deferredToPeer;
+        if (pendingToPeer + deferredToPeer >= Protocol::kMaxPendingPerPeer) {
+            auto expendable = std::find_if(pending_.begin(), pending_.end(), [&](const auto& entry) {
+                return entry.second.to == to &&
+                       (entry.second.msg.has_ping() || replaceable(entry.second.msg));
+            });
+            if (expendable != pending_.end()) {
+                pending_.erase(expendable);
+                --pendingToPeer;
+            } else {
+                auto deferredExpendable = std::find_if(deferred_.begin(), deferred_.end(), [&](const auto& entry) {
+                    return entry.second.to == to &&
+                           (entry.second.msg.has_ping() || replaceable(entry.second.msg));
+                });
+                if (deferredExpendable == deferred_.end()) continue;
+                deferred_.erase(deferredExpendable);
+                --deferredToPeer;
+            }
+        }
+        if (pendingToPeer >= Protocol::kMaxPendingPerPeer || hasDeferred) {
+            deferred_[seq] = std::move(pending);
+            continue;
+        }
+
+        pending_[seq] = pending;
+        auto seqIt = lastSentSeq_.find(to);
+        if (seqIt == lastSentSeq_.end() || seq > seqIt->second) lastSentSeq_[to] = seq;
+        transmit(to, pending.msg);
     }
+    for (auto dIt = deferred_.begin(); dIt != deferred_.end();) {
+        if (dIt->second.to != from) {
+            ++dIt;
+            continue;
+        }
+        size_t pendingToPeer = 0;
+        size_t deferredToPeer = 0;
+        for (const auto& entry : pending_)
+            if (entry.second.to == to) ++pendingToPeer;
+        for (const auto& entry : deferred_)
+            if (entry.second.to == to) ++deferredToPeer;
+        if (pendingToPeer + deferredToPeer >= Protocol::kMaxPendingPerPeer) {
+            auto expendable = std::find_if(pending_.begin(), pending_.end(), [&](const auto& entry) {
+                return entry.second.to == to &&
+                       (entry.second.msg.has_ping() || replaceable(entry.second.msg));
+            });
+            if (expendable != pending_.end()) {
+                pending_.erase(expendable);
+            } else {
+                auto deferredExpendable = std::find_if(deferred_.begin(), deferred_.end(), [&](const auto& entry) {
+                    return entry.second.to == to &&
+                           (entry.second.msg.has_ping() || replaceable(entry.second.msg));
+                });
+                if (deferredExpendable == deferred_.end()) {
+                    Logger::instance().warn("Pending queue full while retargeting to " + to.toString());
+                    dIt = deferred_.erase(dIt);
+                    continue;
+                }
+                deferred_.erase(deferredExpendable);
+            }
+        }
+        dIt->second.to = to;
+        if (newPeerId > 0) dIt->second.msg.set_receiver_id(newPeerId);
+        ++dIt;
+    }
+    sendDeferred(to);
 }
 
 std::vector<Endpoint> Messenger::tick(Millis now) {
+    std::vector<Endpoint> freedSlots;
     for (auto it = pending_.begin(); it != pending_.end();) {
         Pending& p = it->second;
         auto seqIt = lastSentSeq_.find(p.to);
         if (seqIt != lastSentSeq_.end() && seqIt->second - p.msg.msg_seq() >= Protocol::kDedupWindow) {
+            freedSlots.push_back(p.to);
             it = pending_.erase(it);
             continue;
         }
@@ -303,6 +489,9 @@ std::vector<Endpoint> Messenger::tick(Millis now) {
         }
         ++it;
     }
+    std::sort(freedSlots.begin(), freedSlots.end());
+    freedSlots.erase(std::unique(freedSlots.begin(), freedSlots.end()), freedSlots.end());
+    for (const Endpoint& ep : freedSlots) sendDeferred(ep);
 
     std::vector<Endpoint> lost;
     for (auto it = links_.begin(); it != links_.end();) {
@@ -312,10 +501,6 @@ std::vector<Endpoint> Messenger::tick(Millis now) {
             const Endpoint ep = it->first;
             it = links_.erase(it);
             lastSentSeq_.erase(ep);
-            for (auto pIt = pending_.begin(); pIt != pending_.end();) {
-                if (pIt->second.to == ep) pIt = pending_.erase(pIt);
-                else ++pIt;
-            }
             continue;
         }
         if (now - l.lastSent >= Protocol::kRetryMs) {
@@ -326,9 +511,9 @@ std::vector<Endpoint> Messenger::tick(Millis now) {
             pingMsg.set_msg_seq(nextSeq_++);
             pingMsg.mutable_ping();
             finalize(pingMsg, l.peerId);
-            transmit(it->first, pingMsg);
-            track(it->first, pingMsg);
-            l.lastSent = now;
+            if (track(it->first, pingMsg) && !deferred_.count(pingMsg.msg_seq())) {
+                transmit(it->first, pingMsg);
+            }
         }
         ++it;
     }

@@ -15,7 +15,7 @@ public:
     int length() const { return static_cast<int>(cells_.size()); }
     bool occupies(const Coord& c) const;
 
-    void steer(Direction d, const Field& field);
+    bool steer(Direction d, const Field& field);
     Coord nextHead(const Field& field) const;
     void advance(const Field& field, bool grow);
 

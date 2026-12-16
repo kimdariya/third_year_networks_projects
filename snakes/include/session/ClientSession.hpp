@@ -45,7 +45,7 @@ private:
     void onAckedRequest(const Messenger::Incoming& in);
     void adoptConfig(const GameConfig& config);
     void onState(const Messenger::Incoming& in);
-    void bufferEarlyState(const sn::GameState& st, StateSnapshot snap, int receiverId, const Endpoint& source);
+    bool bufferEarlyState(const sn::GameState& st, StateSnapshot snap, int receiverId, const Endpoint& source);
     void applySnapshot(StateSnapshot snap);
     void onRoleChange(const Messenger::Incoming& in);
     void onError(const Messenger::Incoming& in);
@@ -70,8 +70,7 @@ private:
     std::optional<int> expectedJoinId_;
     std::optional<StateSnapshot> buffered_;
     int bufferedReceiver_ = 0;
-    std::unique_ptr<sn::GameMessage> rawBuffered_;
-    int rawBufferedReceiver_ = 0;
+    std::optional<Messenger::Incoming> rawBuffered_;
     int rawBufferedOrder_ = 0;
     int lastOrder_ = 0;
 };

@@ -90,7 +90,12 @@ void MasterSession::ensureDeputy(bool sendNotification) {
 
 int64_t MasterSession::sendState(const Player& to) {
     if (!to.endpoint.valid()) return kInvalidSendSeq;
-    return net_->send(to.endpoint, MessageFactory::state(model_, myId_), to.id);
+    const int64_t seq = net_->send(to.endpoint, MessageFactory::state(model_, myId_), to.id);
+    if (leaving_ && leaveStage_ == kInitialLeaveStage && to.role == NodeRole::Deputy) {
+        leaveSeq_ = seq;
+        leaveStateAcked_ = false;
+    }
+    return seq;
 }
 
 void MasterSession::publish() {
@@ -164,8 +169,11 @@ void MasterSession::onSteer(const Messenger::Incoming& in, int playerId) {
         net_->accept(in, playerId);
         return;
     }
+    if (!model_.steer(playerId, *dir)) {
+        net_->accept(in, playerId);
+        return;
+    }
     lastSteer_[in.from] = in.msg.msg_seq();
-    model_.steer(playerId, *dir);
     net_->accept(in, playerId);
 }
 
@@ -211,7 +219,13 @@ void MasterSession::dropPlayer(int playerId) {
 }
 
 void MasterSession::onMessage(const Messenger::Incoming& in) {
-    if (in.acked) return;
+    if (in.acked) {
+        if (leaving_ && in.acked->msg_seq() == leaveSeq_) {
+            if (leaveStage_ == kInitialLeaveStage && in.acked->has_state()) leaveStateAcked_ = true;
+            if (leaveStage_ == kWaitingLeaveStage && in.acked->has_node_role_change()) leaveRoleAcked_ = true;
+        }
+        return;
+    }
     const sn::GameMessage& m = in.msg;
     if (m.has_join()) {
         onJoin(in);
@@ -244,22 +258,21 @@ void MasterSession::tickLeaving(Millis now) {
         finish();
         return;
     }
+    if (now >= leaveDeadline_) {
+        finish();
+        return;
+    }
     if (leaveStage_ == kInitialLeaveStage) {
-        if (!net_->isPending(leaveSeq_)) {
+        if (leaveStateAcked_) {
             leaveSeq_ = net_->send(
                 dep->endpoint,
                 MessageFactory::roleChange(NodeRole::Normal, NodeRole::Master, model_.nextOrderHint()),
                 dep->id);
-            leaveDeadline_ = now + Protocol::kLinkTimeoutMs;
             leaveStage_ = kWaitingLeaveStage;
-        } else if (now >= leaveDeadline_) {
-            finish();
         }
         return;
     }
-    if (!net_->isPending(leaveSeq_) || now >= leaveDeadline_) {
-        finish();
-    }
+    if (leaveRoleAcked_) finish();
 }
 
 void MasterSession::tick(Millis now) {
@@ -315,6 +328,8 @@ void MasterSession::leave() {
     if (const Player* dep = deputy(); dep && dep->endpoint.valid()) {
         leaving_ = true;
         leaveStage_ = kInitialLeaveStage;
+        leaveStateAcked_ = false;
+        leaveRoleAcked_ = false;
         leaveSeq_ = sendState(*dep);
         leaveDeadline_ = Clock::now() + Protocol::kLinkTimeoutMs;
     } else {

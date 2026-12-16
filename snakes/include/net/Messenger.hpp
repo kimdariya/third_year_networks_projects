@@ -36,8 +36,8 @@ public:
     void retarget(const Endpoint& from, const Endpoint& to, int newPeerId);
     std::vector<Endpoint> tick(Millis now);
 
-    bool isPending(int64_t seq) const { return pending_.count(seq) > 0; }
-    void cancel(int64_t seq) { pending_.erase(seq); }
+    bool isPending(int64_t seq) const { return pending_.count(seq) > 0 || deferred_.count(seq) > 0; }
+    void cancel(int64_t seq);
     bool canRemember(const Endpoint& from) const {
         return windows_.count(from) > 0 || windows_.size() < Protocol::kMaxKnownEndpoints;
     }
@@ -69,7 +69,8 @@ private:
     void finalize(snakes::v2::GameMessage& msg, int receiverId) const;
     int peerIdFor(const Endpoint& peer) const;
     void transmit(const Endpoint& to, const snakes::v2::GameMessage& msg);
-    void track(const Endpoint& to, const snakes::v2::GameMessage& msg);
+    bool track(const Endpoint& to, const snakes::v2::GameMessage& msg);
+    void sendDeferred(const Endpoint& to);
     void remember(const Incoming& in, const snakes::v2::GameMessage& reply);
     Window* windowFor(const Endpoint& from, bool create);
 
@@ -78,6 +79,7 @@ private:
     int selfId_ = 0;
     int64_t nextSeq_ = 0;
     std::map<int64_t, Pending> pending_;
+    std::map<int64_t, Pending> deferred_;
     std::map<Endpoint, Link> links_;
     std::map<Endpoint, Window> windows_;
     std::map<Endpoint, int64_t> lastSentSeq_;

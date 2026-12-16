@@ -14,8 +14,10 @@ bool Snake::occupies(const Coord& c) const {
     return std::find(cells_.begin(), cells_.end(), c) != cells_.end();
 }
 
-void Snake::steer(Direction d, const Field& field) {
-    if (field.step(head(), d) != cells_[1]) pending_ = d;
+bool Snake::steer(Direction d, const Field& field) {
+    if (field.step(head(), d) == cells_[1]) return false;
+    pending_ = d;
+    return true;
 }
 
 Direction Snake::effectiveDirection(const Field& field) const {

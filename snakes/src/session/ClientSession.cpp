@@ -52,7 +52,7 @@ ClientSession::~ClientSession() = default;
 
 void ClientSession::sendJoin(const std::string& playerName, PlayerStatus requested) {
     net_->setGameName(gameName_);
-    joinSeq_ = net_->send(master_, MessageFactory::join(playerName, gameName_, requested));
+    joinSeq_ = net_->send(master_, MessageFactory::join(playerName, gameName_, requested), masterId_);
 }
 
 std::string ClientSession::statusText() const {
@@ -114,6 +114,14 @@ void ClientSession::onAnnouncement(const Messenger::Incoming& in) {
         if (in.from == master_ && e.master != master_) {
             net_->retarget(master_, e.master, e.masterId());
             master_ = e.master;
+            if (!acked_) {
+                net_->setSelfId(0);
+                expectedJoinId_.reset();
+                buffered_.reset();
+                bufferedReceiver_ = 0;
+                rawBuffered_.reset();
+                rawBufferedOrder_ = 0;
+            }
         }
         masterId_ = e.masterId();
         if (acked_) net_->watch(master_, masterId_);
@@ -138,17 +146,6 @@ void ClientSession::onAckedRequest(const Messenger::Incoming& in) {
         acked_ = true;
         reannounceStarted_.reset();
         net_->watch(master_, masterId_);
-        if (configKnown_ && rawBuffered_) {
-            const sn::GameMessage& m = *rawBuffered_;
-            if (rawBufferedOrder_ > lastOrder_) {
-                auto snap = ProtoMapper::snapshot(m.state().state(), model_.config(), master_);
-                if (snap) {
-                    buffered_ = std::move(snap);
-                    bufferedReceiver_ = m.has_receiver_id() ? m.receiver_id() : rawBufferedReceiver_;
-                }
-            }
-            rawBuffered_.reset();
-        }
         if (buffered_) {
             auto snap = std::move(*buffered_);
             buffered_.reset();
@@ -159,16 +156,19 @@ void ClientSession::onAckedRequest(const Messenger::Incoming& in) {
     }
 }
 
-void ClientSession::bufferEarlyState(const sn::GameState& st, StateSnapshot snap, int receiverId,
+bool ClientSession::bufferEarlyState(const sn::GameState& st, StateSnapshot snap, int receiverId,
                                      const Endpoint& source) {
     auto selfByEp = findSelfIdByEndpoint(st.players(), source, net_->localEndpoint());
-    if (!selfByEp || receiverId != *selfByEp) return;
-    if (expectedJoinId_ && *expectedJoinId_ != receiverId) return;
+    if (!selfByEp || receiverId <= 0 || receiverId != *selfByEp) return false;
+    if (myId_ > 0 && receiverId != myId_) return false;
+    if (expectedJoinId_ && *expectedJoinId_ != receiverId) return false;
     expectedJoinId_ = receiverId;
+    net_->setSelfId(receiverId);
     if (!buffered_ || snap.stateOrder > buffered_->stateOrder) {
         buffered_ = std::move(snap);
         bufferedReceiver_ = receiverId;
     }
+    return true;
 }
 
 void ClientSession::adoptConfig(const GameConfig& config) {
@@ -179,42 +179,45 @@ void ClientSession::adoptConfig(const GameConfig& config) {
     configKnown_ = true;
     model_.adoptConfig(config);
     if (rawBuffered_) {
-        auto rawCopy = std::move(rawBuffered_);
-        const sn::GameMessage& m = *rawCopy;
-        int receiver = rawBufferedReceiver_;
-        int order = rawBufferedOrder_;
-        if (order > lastOrder_) {
-            auto snap = ProtoMapper::snapshot(m.state().state(), model_.config(), master_);
-            if (snap) {
-                if (acked_) {
-                    if (receiver == 0 || receiver == myId_) applySnapshot(std::move(*snap));
-                } else {
-                    bufferEarlyState(m.state().state(), std::move(*snap), receiver, master_);
-                }
-            }
+        Messenger::Incoming raw = std::move(*rawBuffered_);
+        rawBuffered_.reset();
+        rawBufferedOrder_ = 0;
+        const sn::GameState& st = raw.msg.state().state();
+        const int receiverId = raw.msg.has_receiver_id() ? raw.msg.receiver_id() : 0;
+        auto snap = ProtoMapper::snapshot(st, model_.config(), raw.from);
+        if (!snap || !bufferEarlyState(st, std::move(*snap), receiverId, raw.from)) return;
+
+        net_->accept(raw);
+        if (acked_ && buffered_) {
+            auto validSnapshot = std::move(*buffered_);
+            buffered_.reset();
+            if (bufferedReceiver_ == myId_ && validSnapshot.stateOrder > lastOrder_)
+                applySnapshot(std::move(validSnapshot));
+            bufferedReceiver_ = 0;
         }
     }
 }
 
 void ClientSession::onState(const Messenger::Incoming& in) {
     const sn::GameState& st = in.msg.state().state();
-    net_->accept(in);
     if (!configKnown_) {
-        if (st.state_order() > rawBufferedOrder_) {
+        if (st.state_order() < 0) return;
+        if (!rawBuffered_ || st.state_order() > rawBufferedOrder_) {
             rawBufferedOrder_ = st.state_order();
-            rawBuffered_ = std::make_unique<sn::GameMessage>(in.msg);
-            rawBufferedReceiver_ = in.msg.has_receiver_id() ? in.msg.receiver_id() : 0;
+            rawBuffered_ = in;
         }
         return;
     }
-    if (st.state_order() <= lastOrder_) return;
     auto snap = ProtoMapper::snapshot(st, model_.config(), in.from);
     if (!snap) return;
     if (!acked_) {
         const int recId = in.msg.has_receiver_id() ? in.msg.receiver_id() : 0;
-        bufferEarlyState(st, std::move(*snap), recId, in.from);
+        if (!bufferEarlyState(st, std::move(*snap), recId, in.from)) return;
+        net_->accept(in);
         return;
     }
+    net_->accept(in);
+    if (st.state_order() <= lastOrder_) return;
     applySnapshot(std::move(*snap));
 }
 
@@ -299,13 +302,16 @@ void ClientSession::tickJoining(Millis now) {
         }
         if (auto other = catalog_.findOtherMaster(gameName_, master_)) {
             net_->retarget(master_, other->master, other->masterId());
+            net_->setSelfId(0);
             master_ = other->master;
             masterId_ = other->masterId();
             joinStarted_ = now;
             reannounceStarted_.reset();
             expectedJoinId_.reset();
             buffered_.reset();
+            bufferedReceiver_ = 0;
             rawBuffered_.reset();
+            rawBufferedOrder_ = 0;
         }
     }
     if (now - joinStarted_ >= Protocol::kJoinTimeoutMs) {
@@ -341,7 +347,7 @@ void ClientSession::switchMaster(const Endpoint& endpoint, int id) {
 
 std::unique_ptr<Session> ClientSession::successor() {
     if (!promote_ || finished()) return nullptr;
-    net_->unwatch(master_);
+    net_->retarget(master_, net_->localEndpoint(), myId_);
     model_.removePlayer(masterId_);
     model_.setRole(myId_, NodeRole::Master);
     auto next = std::make_unique<MasterSession>(std::move(net_), std::move(model_), gameName_, myId_);

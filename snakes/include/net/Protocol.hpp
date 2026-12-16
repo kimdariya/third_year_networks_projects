@@ -33,6 +33,7 @@ public:
     static void fill(sn::GameState* out, const GameModel& model, int senderId);
 
     static std::optional<std::vector<Player>> players(const sn::GamePlayers& in, const Endpoint& source);
+    static bool validTopology(const std::vector<Player>& players);
     static std::optional<StateSnapshot> snapshot(const sn::GameState& in, const GameConfig& config,
                                                  const Endpoint& source);
     static std::vector<GameEntry> entries(const sn::GameMessage::AnnouncementMsg& in, const Endpoint& source);
@@ -42,7 +43,6 @@ public:
 private:
     static void fill(sn::GameState::Snake* out, const Snake& snake, const Field& field);
     static std::optional<Snake> snake(const sn::GameState::Snake& in, const Field& field);
-    static bool validTopology(const std::vector<Player>& players);
 };
 
 class MessageFactory {
